@@ -296,8 +296,11 @@ export function useSaveAttendanceMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: saveAttendance,
-    onSuccess: (_, variables) => {
+    onSuccess: (savedRecord) => {
       recordLastDbSave();
+      if (savedRecord?.date && savedRecord?.dormId) {
+        queryClient.setQueryData(["attendance", savedRecord.date, savedRecord.dormId], savedRecord);
+      }
       queryClient.invalidateQueries({ queryKey: ["attendance"] });
       queryClient.invalidateQueries({ queryKey: ["allAttendanceRecords"] });
       queryClient.invalidateQueries({ queryKey: ["dailyReport"] });

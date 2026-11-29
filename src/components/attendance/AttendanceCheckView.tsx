@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useMemo } from "react";
+import React, { useEffect, useState, useMemo, useRef, useCallback } from "react";
 import { DailyAttendance, Dormitory, Notice, Student, StudentAttendanceRecord, UserProfile, SystemSettings } from "../../types";
-import { formatThaiFullDate, formatThaiMediumDate, getPreviousDateString, getTodayDateString, isDormAttendancePaused, isDormPresentStatus } from "../../utils/dateUtils";
+import { formatThaiFullDate, formatThaiMediumDate, getPreviousDateString, getTodayDateString, isDormAttendancePaused, isDormPresentStatus, isRealAttendanceCheck } from "../../utils/dateUtils";
 import { formatStudentId } from "../../utils/studentUtils";
 import { fetchAttendance } from "../../services/api";
 import { ThaiDatePicker } from "../common/ThaiDatePicker";
@@ -25,6 +25,7 @@ const parseStudentNo = (no: string | number | undefined): number => {
 };
 import {
   AlertCircle,
+  ArrowRight,
   Bell,
   BookOpen,
   Calendar,
@@ -33,19 +34,19 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Eye,
   Home,
   Loader2,
   Lock,
   Megaphone,
   Plus,
+  RotateCcw,
   Save,
   Search,
-  Sparkles,
   Trash2,
   UserCheck,
   UserMinus,
   Users,
-  UserX,
   X,
   PauseCircle,
   PlayCircle,
@@ -58,6 +59,8 @@ interface AttendanceCheckViewProps {
   selectedDormId: string;
   onDormChange: (dormId: string) => void;
   students: Student[];
+  isLoadingStudents?: boolean;
+  todayAttendance?: Record<string, DailyAttendance>;
   attendanceData?: DailyAttendance;
   notices: Notice[];
   onSaveAttendance: (payload: Partial<DailyAttendance>) => Promise<void>;
@@ -72,11 +75,84 @@ interface AttendanceCheckViewProps {
   onBulkHomeBreak?: (mode: "SET_HOME_BREAK" | "REVERT_NORMAL") => Promise<void>;
 }
 
+const getDraftStorageKey = (date: string, dormId: string) =>
+  `dorm_attendance_draft_${date}_${dormId}`;
+
+const STATUS_LABELS: Record<StudentAttendanceRecord["status"], string> = {
+  ROUND_HOME: "รอบกลับบ้าน",
+  PRESENT: "อยู่หอพัก",
+  QUARANTINE: "อยู่หอพัก (กักตัว)",
+  HOME: "กลับบ้าน",
+  CAMP: "เข้าค่าย",
+  SICK: "ป่วย",
+  SKILL_COMP: "แข่งทักษะ",
+  EXCHANGE: "แลกเปลี่ยน",
+  WALK_STUDY: "เดินเรียน",
+  SEMESTER_BREAK: "ปิดภาคเรียน",
+  NOT_ARRIVED: "ยังไม่เข้าหอพัก",
+  OTHER: "อื่น"
+};
+
+const sortStudentsByGradeRoomNo = (list: Student[]): Student[] => {
+  return [...list].sort((a, b) => {
+    const gradeA = parseGradeNum(a.grade);
+    const gradeB = parseGradeNum(b.grade);
+    if (gradeA !== gradeB) return gradeA - gradeB;
+
+    const roomA = parseRoomNum(a.room);
+    const roomB = parseRoomNum(b.room);
+    if (roomA !== roomB) return roomA - roomB;
+
+    const noA = parseStudentNo(a.no);
+    const noB = parseStudentNo(b.no);
+    if (noA !== noB) return noA - noB;
+
+    return (a.studentId || "").localeCompare(b.studentId || "", "th", { numeric: true });
+  });
+};
+
+const groupStudentsByClassRoom = (list: Student[]): { classRoom: string; items: Student[] }[] => {
+  const groups: { classRoom: string; items: Student[] }[] = [];
+  const indexMap = new Map<string, number>();
+  list.forEach((s) => {
+    const rawGrade = String(s.grade || "").trim();
+    const gradeStr = rawGrade ? (rawGrade.startsWith("ม.") ? rawGrade : `ม.${rawGrade}`) : "ไม่ระบุชั้น";
+    const roomStr = s.room !== undefined && s.room !== null && String(s.room).trim() !== "" ? String(s.room).trim() : "-";
+    const key = `${gradeStr}/${roomStr}`;
+    const existingIdx = indexMap.get(key);
+    if (existingIdx !== undefined) {
+      groups[existingIdx].items.push(s);
+    } else {
+      indexMap.set(key, groups.length);
+      groups.push({ classRoom: key, items: [s] });
+    }
+  });
+  return groups;
+};
+
+const getAttendanceDataSignature = (data?: DailyAttendance): string => {
+  if (!data) return "NONE";
+  return JSON.stringify({
+    id: data.id,
+    date: data.date,
+    dormId: data.dormId,
+    status: data.status,
+    isHomeBreak: Boolean(data.isHomeBreak),
+    checkedAt: data.checkedAt || "",
+    checkedBy: data.checkedBy || "",
+    notes: data.teacherOrientationNotes || [],
+    recordsCount: data.records?.length || 0,
+    records: (data.records || []).map((r) => `${formatStudentId(r.studentId)}:${r.status}:${r.reason || ""}`)
+  });
+};
+
 export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
   dorms,
   selectedDormId,
   onDormChange,
   students,
+  isLoadingStudents = false,
+  todayAttendance,
   attendanceData,
   notices,
   onSaveAttendance,
@@ -115,7 +191,10 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
 
   const [isHomeBreak, setIsHomeBreak] = useState<boolean>(false);
   const [classRoomFilter, setClassRoomFilter] = useState<string>("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "PRESENT" | "ABSENT">("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [reviewModalTab, setReviewModalTab] = useState<"BOTH" | "ABSENT" | "PRESENT" | null>(null);
+  const [reviewClassRoomFilter, setReviewClassRoomFilter] = useState<string>("ALL");
 
   const availableClassRooms = React.useMemo(() => {
     const set = new Set<string>();
@@ -128,24 +207,59 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b, "th", { numeric: true }));
   }, [students]);
 
-  // Records map: studentId -> StudentAttendanceRecord
+  // Records map: canonical formatStudentId(studentId) -> StudentAttendanceRecord
   const [recordsMap, setRecordsMap] = useState<Record<string, StudentAttendanceRecord>>({});
   // Orientation notes array
   const [orientationNotes, setOrientationNotes] = useState<string[]>([""]);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [actionFeedbackMsg, setActionFeedbackMsg] = useState<{ type: "error" | "warning" | "info" | "success"; text: string } | null>(null);
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
+  const [isBulkHomeBreakConfirmOpen, setIsBulkHomeBreakConfirmOpen] = useState<boolean>(false);
+  const [isBulkSaving, setIsBulkSaving] = useState<boolean>(false);
   const [isCopyingYesterday, setIsCopyingYesterday] = useState<boolean>(false);
   const [copyNoticeMsg, setCopyNoticeMsg] = useState<{ type: "success" | "warning" | "info"; text: string } | null>(null);
+
+  // Draft / Dirty protection refs & states so background syncs or parent re-renders NEVER wipe unsaved edits
+  const [isDirty, setIsDirty] = useState<boolean>(false);
+  const isDirtyRef = useRef<boolean>(false);
+  const [restoredFromDraft, setRestoredFromDraft] = useState<boolean>(false);
+  const [hasRemoteUpdateNotice, setHasRemoteUpdateNotice] = useState<boolean>(false);
+  const activeContextKeyRef = useRef<string>("");
+  const syncedAttSignatureRef = useRef<string>("");
+  const suppressDraftSaveRef = useRef<boolean>(false);
+
+  const markDirty = useCallback((dirty: boolean) => {
+    isDirtyRef.current = dirty;
+    setIsDirty(dirty);
+    if (!dirty) {
+      setRestoredFromDraft(false);
+      setHasRemoteUpdateNotice(false);
+    }
+  }, []);
 
   // Active notices for current selected date
   const activeDateNotices = useMemo(() => {
     return notices.filter((n) => n.date === selectedDate && n.topics && n.topics.length > 0);
   }, [notices, selectedDate]);
 
-  // Head teacher notices auto popup states
+  // Head teacher notices auto popup states (persisted per day in sessionStorage so re-entering doesn't re-block)
   const [isAutoNoticePopupOpen, setIsAutoNoticePopupOpen] = useState<boolean>(false);
-  const [hasDismissedPopupToday, setHasDismissedPopupToday] = useState<boolean>(false);
+  const [hasDismissedPopupToday, setHasDismissedPopupToday] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(`dorm_notice_popup_dismissed_${todayStr}`) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const dismissNoticePopupToday = useCallback(() => {
+    setIsAutoNoticePopupOpen(false);
+    setHasDismissedPopupToday(true);
+    try {
+      sessionStorage.setItem(`dorm_notice_popup_dismissed_${todayStr}`, "1");
+    } catch {}
+  }, [todayStr]);
 
   // Auto trigger popup on page entry when today has head teacher notices
   useEffect(() => {
@@ -179,100 +293,220 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
     }
   }, [accessibleDorms, selectedDormId, onDormChange]);
 
-  // Initialize records from existing attendanceData or default to all PRESENT (with semester break auto-carry)
-  useEffect(() => {
-    if (attendanceData && attendanceData.records && attendanceData.records.length > 0) {
-      setIsHomeBreak(attendanceData.isHomeBreak || false);
+  // Helper to build clean state from attendanceData + students
+  const applyRemoteAttendanceState = useCallback(
+    (sourceData: DailyAttendance | undefined, dormStudents: Student[]) => {
+      suppressDraftSaveRef.current = true;
+      if (sourceData && sourceData.records && sourceData.records.length > 0) {
+        const isAllBreak =
+          sourceData.status === "SEMESTER_BREAK" ||
+          (Array.isArray(sourceData.records) &&
+            sourceData.records.length > 0 &&
+            sourceData.records.every((r) => r.status === "SEMESTER_BREAK"));
+        const isAllHomeBreak =
+          Boolean(sourceData.isHomeBreak) ||
+          sourceData.status === "HOME_BREAK" ||
+          sourceData.records.every((r) => r.status === "ROUND_HOME");
 
-      const isAllBreak =
-        attendanceData.status === "SEMESTER_BREAK" ||
-        (Array.isArray(attendanceData.records) &&
-          attendanceData.records.length > 0 &&
-          attendanceData.records.every((r) => r.status === "SEMESTER_BREAK"));
-      const isAllHomeBreak =
-        attendanceData.isHomeBreak ||
-        attendanceData.status === "HOME_BREAK" ||
-        attendanceData.records.every((r) => r.status === "ROUND_HOME");
+        setIsHomeBreak(isAllHomeBreak);
 
-      if (isAllHomeBreak) {
-        setIsHomeBreak(true);
-      }
-
-      if (attendanceData.teacherOrientationNotes && attendanceData.teacherOrientationNotes.length > 0) {
-        // เมื่อเลือก ปิดภาคเรียน และ รอบกลับบ้าน ในช่องบันทึกเรื่องที่ครูประจำหอพักอบรมนักเรียนในวันนี้ ไม่ต้องกรอกข้อมูลใดๆ ปล่อยว่าง
-        const cleaned = (isAllBreak || isAllHomeBreak)
-          ? attendanceData.teacherOrientationNotes.filter(
-              (n) => n && n.trim().length > 0 && n.trim() !== "ปิดภาคเรียน" && n.trim() !== "รอบกลับบ้าน"
-            )
-          : attendanceData.teacherOrientationNotes;
-        setOrientationNotes(cleaned.length > 0 ? cleaned : [""]);
-      } else {
-        setOrientationNotes([""]);
-      }
-
-      const map: Record<string, StudentAttendanceRecord> = {};
-      attendanceData.records?.forEach((rec) => {
-        const sid = formatStudentId(rec.studentId);
-        const record = { ...rec, studentId: sid };
-        map[sid] = record;
-        if (rec.studentId !== sid) {
-          map[rec.studentId] = record;
-        }
-      });
-
-      // Default missing students
-      students.forEach((s) => {
-        const sid = formatStudentId(s.studentId);
-        const existingRec = map[sid] || map[s.studentId];
-        if (!existingRec) {
-          const newRec: StudentAttendanceRecord = {
-            studentId: sid,
-            status: isAllBreak ? "SEMESTER_BREAK" : isAllHomeBreak ? "ROUND_HOME" : "PRESENT",
-            reason: isAllBreak ? "ปิดภาคเรียน" : isAllHomeBreak ? "รอบกลับบ้าน" : ""
-          };
-          map[sid] = newRec;
-          map[s.studentId] = newRec;
+        if (sourceData.teacherOrientationNotes && sourceData.teacherOrientationNotes.length > 0) {
+          const cleaned =
+            isAllBreak || isAllHomeBreak
+              ? sourceData.teacherOrientationNotes.filter(
+                  (n) => n && n.trim().length > 0 && n.trim() !== "ปิดภาคเรียน" && n.trim() !== "รอบกลับบ้าน"
+                )
+              : sourceData.teacherOrientationNotes;
+          setOrientationNotes(cleaned.length > 0 ? cleaned : [""]);
         } else {
-          existingRec.studentId = sid;
-          map[sid] = existingRec;
+          setOrientationNotes([""]);
         }
-      });
-      setRecordsMap(map);
-    } else if (attendanceData && attendanceData.status === "SEMESTER_BREAK") {
-      setIsHomeBreak(false);
-      // ปล่อยว่าง ไม่ต้องกรอกข้อมูลใดๆ
-      setOrientationNotes([""]);
-      const map: Record<string, StudentAttendanceRecord> = {};
-      students.forEach((s) => {
-        const sid = formatStudentId(s.studentId);
-        const rec: StudentAttendanceRecord = {
-          studentId: sid,
-          status: "SEMESTER_BREAK",
-          reason: "ปิดภาคเรียน",
-          note: "ปิดภาคเรียน"
-        };
-        map[sid] = rec;
-        map[s.studentId] = rec;
-      });
-      setRecordsMap(map);
-    } else {
-      setIsHomeBreak(false);
-      setOrientationNotes([""]);
 
-      // กำหนดให้นักเรียนทุกคนเริ่มต้นเป็น "อยู่หอพัก" (PRESENT) ตามปกติ
-      const map: Record<string, StudentAttendanceRecord> = {};
-      students.forEach((s) => {
-        const sid = formatStudentId(s.studentId);
-        const rec = { studentId: sid, status: "PRESENT" as const };
-        map[sid] = rec;
-        map[s.studentId] = rec;
-      });
-      setRecordsMap(map);
+        const existingMap: Record<string, StudentAttendanceRecord> = {};
+        sourceData.records.forEach((rec) => {
+          const sid = formatStudentId(rec.studentId);
+          existingMap[sid] = { ...rec, studentId: sid };
+        });
 
-      // ระบบเช็คยอดปกติ: นักเรียนทุกคนเริ่มต้นเป็น "อยู่หอพัก" (PRESENT)
-      // ยกเลิกระบบเช็คยอดอัตโนมัติจากวันก่อนหน้าตามที่ผู้ใช้ร้องขอ (เจ้าหน้าที่จะเป็นผู้กำหนดสถานะเอง)
+        const map: Record<string, StudentAttendanceRecord> = {};
+        if (dormStudents.length > 0) {
+          dormStudents.forEach((s) => {
+            const sid = formatStudentId(s.studentId);
+            const existingRec = existingMap[sid];
+            if (!existingRec) {
+              map[sid] = {
+                studentId: sid,
+                status: isAllBreak ? "SEMESTER_BREAK" : isAllHomeBreak ? "ROUND_HOME" : "PRESENT",
+                reason: isAllBreak ? "ปิดภาคเรียน" : isAllHomeBreak ? "รอบกลับบ้าน" : ""
+              };
+            } else {
+              map[sid] = { ...existingRec, studentId: sid };
+            }
+          });
+        } else {
+          Object.assign(map, existingMap);
+        }
+        setRecordsMap(map);
+      } else if (sourceData && sourceData.status === "SEMESTER_BREAK") {
+        setIsHomeBreak(false);
+        setOrientationNotes([""]);
+        const map: Record<string, StudentAttendanceRecord> = {};
+        dormStudents.forEach((s) => {
+          const sid = formatStudentId(s.studentId);
+          map[sid] = {
+            studentId: sid,
+            status: "SEMESTER_BREAK",
+            reason: "ปิดภาคเรียน",
+            note: "ปิดภาคเรียน"
+          };
+        });
+        setRecordsMap(map);
+      } else {
+        setIsHomeBreak(false);
+        setOrientationNotes([""]);
+        const map: Record<string, StudentAttendanceRecord> = {};
+        dormStudents.forEach((s) => {
+          const sid = formatStudentId(s.studentId);
+          map[sid] = { studentId: sid, status: "PRESENT" };
+        });
+        setRecordsMap(map);
+      }
+      syncedAttSignatureRef.current = getAttendanceDataSignature(sourceData);
+      markDirty(false);
+      setTimeout(() => {
+        suppressDraftSaveRef.current = false;
+      }, 0);
+    },
+    [markDirty]
+  );
+
+  // Initialize or safely sync records ONLY when context changes, draft exists, or clean state receives remote data
+  useEffect(() => {
+    const contextKey = `${selectedDormId}__${selectedDate}`;
+    const isContextSwitch = activeContextKeyRef.current !== contextKey;
+    const incomingSig = getAttendanceDataSignature(attendanceData);
+
+    if (isContextSwitch) {
+      activeContextKeyRef.current = contextKey;
+      setSaveSuccessMsg(null);
+      setCopyNoticeMsg(null);
+      setActionFeedbackMsg(null);
+      setHasRemoteUpdateNotice(false);
+      setStatusFilter("ALL");
+      setReviewModalTab(null);
+
+      // Try restoring unsaved session draft for this dorm & date first
+      try {
+        const rawDraft = sessionStorage.getItem(getDraftStorageKey(selectedDate, selectedDormId));
+        if (rawDraft) {
+          const parsed = JSON.parse(rawDraft);
+          if (parsed && typeof parsed === "object" && parsed.recordsMap) {
+            suppressDraftSaveRef.current = true;
+            const normalizedMap: Record<string, StudentAttendanceRecord> = {};
+            Object.entries(parsed.recordsMap as Record<string, StudentAttendanceRecord>).forEach(([k, v]) => {
+              const sid = formatStudentId(v?.studentId || k);
+              normalizedMap[sid] = { ...v, studentId: sid };
+            });
+            // Ensure any newly present students in dorm are included
+            students.forEach((s) => {
+              const sid = formatStudentId(s.studentId);
+              if (!normalizedMap[sid]) {
+                normalizedMap[sid] = { studentId: sid, status: parsed.isHomeBreak ? "ROUND_HOME" : "PRESENT" };
+              }
+            });
+            setRecordsMap(normalizedMap);
+            setIsHomeBreak(Boolean(parsed.isHomeBreak));
+            setOrientationNotes(
+              Array.isArray(parsed.orientationNotes) && parsed.orientationNotes.length > 0
+                ? parsed.orientationNotes
+                : [""]
+            );
+            syncedAttSignatureRef.current = incomingSig;
+            isDirtyRef.current = true;
+            setIsDirty(true);
+            setRestoredFromDraft(true);
+            setTimeout(() => {
+              suppressDraftSaveRef.current = false;
+            }, 0);
+            return;
+          }
+        }
+      } catch {}
+
+      applyRemoteAttendanceState(attendanceData, students);
+      return;
     }
-  }, [attendanceData, students, selectedDormId, selectedDate]);
+
+    // Same context (selectedDormId & selectedDate did NOT change):
+    // 1. If user has unsaved edits, NEVER overwrite recordsMap or orientationNotes!
+    if (isDirtyRef.current) {
+      if (incomingSig !== syncedAttSignatureRef.current && incomingSig !== "NONE") {
+        setHasRemoteUpdateNotice(true);
+      }
+      // Still merge any newly loaded students into recordsMap without overwriting existing choices
+      if (students.length > 0) {
+        setRecordsMap((prev) => {
+          let added = false;
+          const next = { ...prev };
+          students.forEach((s) => {
+            const sid = formatStudentId(s.studentId);
+            if (!next[sid]) {
+              next[sid] = { studentId: sid, status: isHomeBreak ? "ROUND_HOME" : "PRESENT" };
+              added = true;
+            }
+          });
+          return added ? next : prev;
+        });
+      }
+      return;
+    }
+
+    // 2. User has NO unsaved edits: sync if attendanceData changed OR if students finished loading/changed
+    if (incomingSig !== syncedAttSignatureRef.current) {
+      applyRemoteAttendanceState(attendanceData, students);
+    } else if (students.length > 0) {
+      setRecordsMap((prev) => {
+        const expectedCount = students.length;
+        const currentKeys = Object.keys(prev);
+        const missingStudent = students.some((s) => !prev[formatStudentId(s.studentId)]);
+        if (currentKeys.length !== expectedCount || missingStudent) {
+          const defaultStatus: StudentAttendanceRecord["status"] =
+            attendanceData?.status === "SEMESTER_BREAK"
+              ? "SEMESTER_BREAK"
+              : attendanceData?.isHomeBreak || attendanceData?.status === "HOME_BREAK"
+              ? "ROUND_HOME"
+              : "PRESENT";
+          const next: Record<string, StudentAttendanceRecord> = {};
+          students.forEach((s) => {
+            const sid = formatStudentId(s.studentId);
+            next[sid] = prev[sid] || { studentId: sid, status: defaultStatus };
+          });
+          return next;
+        }
+        return prev;
+      });
+    }
+  }, [attendanceData, students, selectedDormId, selectedDate, applyRemoteAttendanceState, isHomeBreak]);
+
+  // Persist unsaved edits to sessionStorage so temporary tab switches or accidental refreshes never lose progress
+  useEffect(() => {
+    if (suppressDraftSaveRef.current) return;
+    if (!selectedDormId || !selectedDate) return;
+    const key = getDraftStorageKey(selectedDate, selectedDormId);
+    if (isDirty) {
+      try {
+        sessionStorage.setItem(
+          key,
+          JSON.stringify({
+            recordsMap,
+            orientationNotes,
+            isHomeBreak,
+            updatedAt: Date.now()
+          })
+        );
+      } catch {}
+    }
+  }, [isDirty, recordsMap, orientationNotes, isHomeBreak, selectedDate, selectedDormId]);
 
   const currentDorm = dorms.find((d) => d.id === selectedDormId) || dorms[0];
 
@@ -285,67 +519,97 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
     if (nextState) {
       // โหมดวันรอบกลับบ้าน เปิดอยู่ -> สถานะการเช็คยอดนักเรียนทุกคนเป็น "รอบกลับบ้าน" (ROUND_HOME)
       students.forEach((s) => {
-        updated[s.studentId] = { studentId: s.studentId, status: "ROUND_HOME", reason: "รอบกลับบ้าน" };
+        const sid = formatStudentId(s.studentId);
+        updated[sid] = { studentId: sid, status: "ROUND_HOME", reason: "รอบกลับบ้าน" };
       });
       // เมื่อเลือก รอบกลับบ้าน ไม่ต้องกรอกข้อมูลใดๆ ปล่อยว่าง
       setOrientationNotes([""]);
     } else {
       // โหมด ปิด (วันปกติ) -> สถานะการเช็คยอดนักเรียนทุกคนเป็น "อยู่หอพัก" (PRESENT)
       students.forEach((s) => {
-        updated[s.studentId] = { studentId: s.studentId, status: "PRESENT", reason: "" };
+        const sid = formatStudentId(s.studentId);
+        updated[sid] = { studentId: sid, status: "PRESENT", reason: "" };
       });
     }
     setRecordsMap(updated);
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   // Mark all students present ("อยู่หอพัก")
   const handleMarkAllPresent = () => {
     const updated: Record<string, StudentAttendanceRecord> = {};
     students.forEach((s) => {
-      updated[s.studentId] = { studentId: s.studentId, status: "PRESENT", reason: "" };
+      const sid = formatStudentId(s.studentId);
+      updated[sid] = { studentId: sid, status: "PRESENT", reason: "" };
     });
     setRecordsMap(updated);
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   // Mark all students home ("กลับบ้าน")
   const handleMarkAllHome = () => {
     const updated: Record<string, StudentAttendanceRecord> = {};
     students.forEach((s) => {
-      updated[s.studentId] = { studentId: s.studentId, status: "HOME", reason: "กลับบ้าน" };
+      const sid = formatStudentId(s.studentId);
+      updated[sid] = { studentId: sid, status: "HOME", reason: "กลับบ้าน" };
     });
     setRecordsMap(updated);
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   // Mark all students semester break ("ปิดภาคเรียน")
   const handleMarkAllSemesterBreak = () => {
     const updated: Record<string, StudentAttendanceRecord> = {};
     students.forEach((s) => {
-      updated[s.studentId] = { studentId: s.studentId, status: "SEMESTER_BREAK", reason: "ปิดภาคเรียน" };
+      const sid = formatStudentId(s.studentId);
+      updated[sid] = { studentId: sid, status: "SEMESTER_BREAK", reason: "ปิดภาคเรียน" };
     });
     setRecordsMap(updated);
     setIsHomeBreak(false);
     // เมื่อเลือก ปิดภาคเรียน ไม่ต้องกรอกข้อมูลใดๆ ปล่อยว่าง
     setOrientationNotes([""]);
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   // Mark all students not arrived ("ยังไม่เข้าหอพัก")
   const handleMarkAllNotArrived = () => {
     const updated: Record<string, StudentAttendanceRecord> = {};
     students.forEach((s) => {
-      updated[s.studentId] = { studentId: s.studentId, status: "NOT_ARRIVED", reason: "ยังไม่เข้าหอพัก" };
+      const sid = formatStudentId(s.studentId);
+      updated[sid] = { studentId: sid, status: "NOT_ARRIVED", reason: "ยังไม่เข้าหอพัก" };
     });
     setRecordsMap(updated);
+    setSaveSuccessMsg(null);
+    markDirty(true);
+  };
+
+  // Apply bulk status from select box
+  const handleBulkStatusSelect = (value: string) => {
+    if (value === "PRESENT") {
+      handleMarkAllPresent();
+    } else if (value === "HOME") {
+      handleMarkAllHome();
+    } else if (value === "SEMESTER_BREAK") {
+      handleMarkAllSemesterBreak();
+    } else if (value === "NOT_ARRIVED") {
+      handleMarkAllNotArrived();
+    }
   };
 
   // Copy students who were marked out/home from previous day (เมื่อวาน)
   const handleCopyYesterdayOutStudents = async () => {
     if (!canEditAttendance) {
-      alert("ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง");
+      setActionFeedbackMsg({ type: "warning", text: "ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง" });
       return;
     }
 
     setIsCopyingYesterday(true);
     setCopyNoticeMsg(null);
+    setActionFeedbackMsg(null);
 
     try {
       const prevDateStr = getPreviousDateString(selectedDate);
@@ -369,14 +633,15 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
         return;
       }
 
-      // Build map of previous day's out statuses
+      // Build map of previous day's out statuses keyed by normalized studentId
       const outStatusesMap = new Map<string, { status: StudentAttendanceRecord["status"]; reason?: string }>();
       let copiedCount = 0;
 
       prevRecords.forEach((r) => {
         // If student was NOT present (excluding PRESENT and QUARANTINE)
         if (!isDormPresentStatus(r.status)) {
-          outStatusesMap.set(r.studentId, {
+          const sid = formatStudentId(r.studentId);
+          outStatusesMap.set(sid, {
             status: r.status,
             reason:
               r.reason ||
@@ -401,25 +666,26 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       // If yesterday was Home Break and had no individual records, or if homebreak
       if (prevIsHomeBreak && copiedCount === 0) {
         students.forEach((s) => {
-          outStatusesMap.set(s.studentId, { status: "ROUND_HOME", reason: "รอบกลับบ้าน" });
+          const sid = formatStudentId(s.studentId);
+          outStatusesMap.set(sid, { status: "ROUND_HOME", reason: "รอบกลับบ้าน" });
           copiedCount++;
         });
       }
 
       // Update current recordsMap:
-      // For students in this dorm: if they were out yesterday, assign their out status and reason; otherwise, default to PRESENT
       const newRecordsMap: Record<string, StudentAttendanceRecord> = {};
       students.forEach((s) => {
-        const prevOut = outStatusesMap.get(s.studentId);
+        const sid = formatStudentId(s.studentId);
+        const prevOut = outStatusesMap.get(sid);
         if (prevOut) {
-          newRecordsMap[s.studentId] = {
-            studentId: s.studentId,
+          newRecordsMap[sid] = {
+            studentId: sid,
             status: prevOut.status,
             reason: prevOut.reason || ""
           };
         } else {
-          newRecordsMap[s.studentId] = {
-            studentId: s.studentId,
+          newRecordsMap[sid] = {
+            studentId: sid,
             status: "PRESENT",
             reason: ""
           };
@@ -427,6 +693,8 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       });
 
       setRecordsMap(newRecordsMap);
+      setSaveSuccessMsg(null);
+      markDirty(true);
 
       if (copiedCount > 0) {
         setCopyNoticeMsg({
@@ -465,15 +733,18 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       };
       return {
         ...prev,
-        [sSid]: rec,
-        ...(studentId !== sSid ? { [studentId]: rec } : {})
+        [sSid]: rec
       };
     });
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   // Orientation notes helpers
   const handleAddNoteField = () => {
     setOrientationNotes((prev) => [...prev, ""]);
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   const handleUpdateNote = (index: number, val: string) => {
@@ -482,45 +753,93 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       copy[index] = val;
       return copy;
     });
+    setSaveSuccessMsg(null);
+    markDirty(true);
   };
 
   const handleRemoveNote = (index: number) => {
     setOrientationNotes((prev) => prev.filter((_, i) => i !== index));
+    setSaveSuccessMsg(null);
+    markDirty(true);
+  };
+
+  // Discard draft & reload latest saved state from database
+  const handleDiscardDraftAndReload = () => {
+    try {
+      sessionStorage.removeItem(getDraftStorageKey(selectedDate, selectedDormId));
+    } catch {}
+    applyRemoteAttendanceState(attendanceData, students);
+    setActionFeedbackMsg({ type: "info", text: "โหลดข้อมูลการเช็คยอดล่าสุดจากระบบเรียบร้อยแล้ว" });
   };
 
   // Submit Handler - opens confirmation modal
   const handleSave = () => {
+    setActionFeedbackMsg(null);
+    if (isLoadingStudents && students.length === 0) {
+      setActionFeedbackMsg({
+        type: "warning",
+        text: "กำลังโหลดรายชื่อนักเรียนจากฐานข้อมูล กรุณารอสักครู่ก่อนกดบันทึก"
+      });
+      return;
+    }
     if (isThisDormPaused && !isAdminOrStaff) {
-      alert("⚠️ ขณะนี้หอพักนี้ถูกหยุดการเช็คยอดชั่วคราว เนื่องจากอยู่ระหว่างการปรับปรุงข้อมูลรายชื่อนักเรียน ย้ายหอพัก และนำเข้านักเรียนใหม่ กรุณารอเจ้าหน้าที่เปิดระบบ");
+      setActionFeedbackMsg({
+        type: "error",
+        text: "ขณะนี้หอพักนี้ถูกหยุดการเช็คยอดชั่วคราว เนื่องจากอยู่ระหว่างการปรับปรุงข้อมูลรายชื่อนักเรียน ย้ายหอพัก และนำเข้านักเรียนใหม่ กรุณารอเจ้าหน้าที่เปิดระบบ"
+      });
       return;
     }
     if (!canEditAttendance) {
-      alert("ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง (สิทธิ์แก้ไขย้อนหลังเฉพาะผู้ดูแล/เจ้าหน้าที่ หรือครูหอพักในวันที่ปัจจุบันเท่านั้น)");
+      setActionFeedbackMsg({
+        type: "warning",
+        text: "ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง (สิทธิ์แก้ไขย้อนหลังเฉพาะผู้ดูแล/เจ้าหน้าที่ หรือครูหอพักในวันที่ปัจจุบันเท่านั้น)"
+      });
       return;
     }
     setIsConfirmModalOpen(true);
   };
 
-  // Perform actual save after confirmation
+  // Perform actual save after confirmation (stays on AttendanceCheckView without bouncing user out!)
   const executeSave = async () => {
     if (!canEditAttendance) {
-      alert("ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง");
+      setActionFeedbackMsg({ type: "warning", text: "ท่านไม่มีสิทธิ์แก้ไขการเช็คยอดย้อนหลัง" });
       return;
     }
     setIsConfirmModalOpen(false);
     setIsSaving(true);
     setSaveSuccessMsg(null);
+    setActionFeedbackMsg(null);
     try {
+      // Build deduplicated 1-to-1 records array for all students in this dorm
+      const normalizedRecords: StudentAttendanceRecord[] =
+        students.length > 0
+          ? students.map((s) => {
+              const sid = formatStudentId(s.studentId);
+              const existing = recordsMap[sid] || recordsMap[s.studentId];
+              return {
+                studentId: sid,
+                studentName: `${s.title}${s.firstName} ${s.lastName}`,
+                status: existing?.status || (isHomeBreak ? "ROUND_HOME" : "PRESENT"),
+                reason: existing?.reason || "",
+                ...(existing?.note ? { note: existing.note } : {})
+              };
+            })
+          : Object.values(recordsMap).map((r) => ({
+              ...r,
+              studentId: formatStudentId(r.studentId)
+            }));
+
       const allSemesterBreak =
-        Object.values(recordsMap).length > 0 &&
-        Object.values(recordsMap).every((r) => r.status === "SEMESTER_BREAK");
+        normalizedRecords.length > 0 &&
+        normalizedRecords.every((r) => r.status === "SEMESTER_BREAK");
 
       // เมื่อเลือก ปิดภาคเรียน และ รอบกลับบ้าน ในช่องบันทึกเรื่องที่ครูประจำหอพักอบรมนักเรียนในวันนี้ ไม่ต้องกรอกข้อมูลใดๆ ปล่อยว่าง
-      const notesToSave = (isHomeBreak || allSemesterBreak)
-        ? orientationNotes.filter(
-            (n) => n.trim().length > 0 && n.trim() !== "ปิดภาคเรียน" && n.trim() !== "รอบกลับบ้าน"
-          )
-        : orientationNotes.filter((n) => n.trim().length > 0);
+      const notesToSave =
+        isHomeBreak || allSemesterBreak
+          ? orientationNotes.filter(
+              (n) => n.trim().length > 0 && n.trim() !== "ปิดภาคเรียน" && n.trim() !== "รอบกลับบ้าน"
+            )
+          : orientationNotes.filter((n) => n.trim().length > 0);
 
       const payload: Partial<DailyAttendance> = {
         date: selectedDate,
@@ -529,19 +848,37 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
         status: allSemesterBreak ? "SEMESTER_BREAK" : isHomeBreak ? "HOME_BREAK" : "CHECKED",
         checkedBy: currentUserName,
         teacherOrientationNotes: notesToSave,
-        records: Object.values(recordsMap)
+        records: normalizedRecords
       };
 
       await onSaveAttendance(payload);
-      setSaveSuccessMsg("บันทึกการเช็คยอดสำเร็จเรียบร้อยแล้ว กำลังกลับไปหน้าภาพรวม...");
-      setTimeout(() => {
-        setSaveSuccessMsg(null);
-        if (onReturnToDashboard) {
-          onReturnToDashboard();
-        }
-      }, 1000);
+
+      // Clear draft & mark clean without bouncing away from the attendance check page
+      try {
+        sessionStorage.removeItem(getDraftStorageKey(selectedDate, selectedDormId));
+      } catch {}
+      syncedAttSignatureRef.current = getAttendanceDataSignature({
+        ...(attendanceData || {}),
+        ...payload,
+        id: `${selectedDate}_${selectedDormId}`,
+        date: selectedDate,
+        dormId: selectedDormId
+      } as DailyAttendance);
+      markDirty(false);
+
+      const savedTimeLabel = new Date().toLocaleTimeString("th-TH", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit"
+      });
+      setSaveSuccessMsg(
+        `บันทึกการเช็คยอด ${currentDorm?.name || ""} วันที่ ${formatThaiMediumDate(selectedDate)} สำเร็จเรียบร้อยแล้ว (${savedTimeLabel} น.)`
+      );
     } catch (err: any) {
-      alert("เกิดข้อผิดพลาดในการบันทึก: " + err.message);
+      setActionFeedbackMsg({
+        type: "error",
+        text: `เกิดข้อผิดพลาดในการบันทึก: ${err?.message || "ไม่สามารถบันทึกข้อมูลได้ กรุณาลองใหม่อีกครั้ง"}`
+      });
     } finally {
       setIsSaving(false);
     }
@@ -554,6 +891,14 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
         const gradeStr = String(s.grade).startsWith("ม.") ? String(s.grade) : `ม.${s.grade}`;
         const studentClassRoom = `${gradeStr}/${s.room}`;
         if (studentClassRoom !== classRoomFilter) return false;
+      }
+      if (statusFilter !== "ALL") {
+        const sid = formatStudentId(s.studentId);
+        const rec = recordsMap[sid] || recordsMap[s.studentId];
+        const status = isHomeBreak ? "ROUND_HOME" : rec?.status || "PRESENT";
+        const isPresent = isDormPresentStatus(status);
+        if (statusFilter === "PRESENT" && !isPresent) return false;
+        if (statusFilter === "ABSENT" && isPresent) return false;
       }
       if (searchQuery.trim() !== "") {
         const q = searchQuery.toLowerCase();
@@ -571,46 +916,92 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       return true;
     });
 
-    return list.sort((a, b) => {
-      // 1. ระดับชั้น (Grade: ม.1 < ม.2 < ... < ม.6)
-      const gradeA = parseGradeNum(a.grade);
-      const gradeB = parseGradeNum(b.grade);
-      if (gradeA !== gradeB) return gradeA - gradeB;
+    return sortStudentsByGradeRoomNo(list);
+  }, [students, classRoomFilter, statusFilter, recordsMap, isHomeBreak, searchQuery]);
 
-      // 2. ห้อง (Room: 1 < 2 < 3 ...)
-      const roomA = parseRoomNum(a.room);
-      const roomB = parseRoomNum(b.room);
-      if (roomA !== roomB) return roomA - roomB;
+  // Calculate summary stats for current view (1 record per student)
+  const effectiveSummaryRecords = useMemo(() => {
+    if (students.length > 0) {
+      return students.map((s) => {
+        const sid = formatStudentId(s.studentId);
+        return recordsMap[sid] || recordsMap[s.studentId] || { studentId: sid, status: "PRESENT" as const };
+      });
+    }
+    return Object.values(recordsMap) as StudentAttendanceRecord[];
+  }, [students, recordsMap]);
 
-      // 3. เลขที่ (No: 1 < 2 < 3 ...)
-      const noA = parseStudentNo(a.no);
-      const noB = parseStudentNo(b.no);
-      if (noA !== noB) return noA - noB;
+  const presentCount = effectiveSummaryRecords.filter((r) => isDormPresentStatus(r.status)).length;
+  const absentCount = effectiveSummaryRecords.filter((r) => !isDormPresentStatus(r.status)).length;
 
-      // 4. รหัสนักเรียน (Student ID)
-      return (a.studentId || "").localeCompare(b.studentId || "", "th", { numeric: true });
+  // Bulk select box current value (matches when all students share one of the 4 bulk statuses)
+  const bulkStatusValue = useMemo(() => {
+    if (effectiveSummaryRecords.length === 0) return "";
+    const firstStatus = effectiveSummaryRecords[0]?.status;
+    if (
+      (firstStatus === "PRESENT" ||
+        firstStatus === "HOME" ||
+        firstStatus === "SEMESTER_BREAK" ||
+        firstStatus === "NOT_ARRIVED") &&
+      effectiveSummaryRecords.every((r) => r.status === firstStatus)
+    ) {
+      return firstStatus;
+    }
+    return "";
+  }, [effectiveSummaryRecords]);
+
+  // Pre-sorted and grouped lists for the Present/Absent review modal (sorted by Grade -> Room -> No.)
+  const { presentReviewStudents, absentReviewStudents, presentReviewGroups, absentReviewGroups } = useMemo(() => {
+    const sorted = sortStudentsByGradeRoomNo(students).filter((s) => {
+      if (reviewClassRoomFilter === "ALL") return true;
+      const gradeStr = String(s.grade).startsWith("ม.") ? String(s.grade) : `ม.${s.grade}`;
+      return `${gradeStr}/${s.room}` === reviewClassRoomFilter;
     });
-  }, [students, classRoomFilter, searchQuery]);
+    const presentList: Student[] = [];
+    const absentList: Student[] = [];
+    sorted.forEach((s) => {
+      const sid = formatStudentId(s.studentId);
+      const rec = recordsMap[sid] || recordsMap[s.studentId];
+      const status = isHomeBreak ? "ROUND_HOME" : rec?.status || "PRESENT";
+      if (isDormPresentStatus(status)) {
+        presentList.push(s);
+      } else {
+        absentList.push(s);
+      }
+    });
+    return {
+      presentReviewStudents: presentList,
+      absentReviewStudents: absentList,
+      presentReviewGroups: groupStudentsByClassRoom(presentList),
+      absentReviewGroups: groupStudentsByClassRoom(absentList)
+    };
+  }, [students, recordsMap, isHomeBreak, reviewClassRoomFilter]);
 
-  // Calculate summary stats for current view
-  const presentCount = (Object.values(recordsMap) as StudentAttendanceRecord[]).filter((r) => isDormPresentStatus(r.status)).length;
-  const absentCount = (Object.values(recordsMap) as StudentAttendanceRecord[]).filter((r) => !isDormPresentStatus(r.status)).length;
+  // Next unchecked dorm helper for multi-dorm users
+  const nextDormToCheck = useMemo(() => {
+    if (accessibleDorms.length <= 1) return null;
+    const otherDorms = accessibleDorms.filter((d) => d.id !== selectedDormId);
+    if (otherDorms.length === 0) return null;
+    if (isToday && todayAttendance) {
+      const unchecked = otherDorms.find((d) => !isRealAttendanceCheck(todayAttendance[d.id]));
+      if (unchecked) return unchecked;
+    }
+    const currentIdx = accessibleDorms.findIndex((d) => d.id === selectedDormId);
+    return accessibleDorms[(currentIdx + 1) % accessibleDorms.length] || otherDorms[0];
+  }, [accessibleDorms, selectedDormId, isToday, todayAttendance]);
 
-
+  const isAlreadyCheckedOnDate = Boolean(attendanceData && isRealAttendanceCheck(attendanceData));
 
   // ตรวจสอบว่ามีการเลือก ปิดภาคเรียน หรือ รอบกลับบ้าน หรือไม่
   const isSemesterBreakSelected = useMemo(() => {
-    if (attendanceData?.status === "SEMESTER_BREAK") return true;
-    const records = Object.values(recordsMap);
-    return records.length > 0 && records.every((r) => r.status === "SEMESTER_BREAK");
-  }, [attendanceData?.status, recordsMap]);
+    if (!isDirty && attendanceData?.status === "SEMESTER_BREAK") return true;
+    return effectiveSummaryRecords.length > 0 && effectiveSummaryRecords.every((r) => r.status === "SEMESTER_BREAK");
+  }, [isDirty, attendanceData?.status, effectiveSummaryRecords]);
 
   const isHomeBreakSelected = useMemo(() => {
     if (isHomeBreak) return true;
-    if (attendanceData?.isHomeBreak || attendanceData?.status === "HOME_BREAK") return true;
-    const records = Object.values(recordsMap);
-    return records.length > 0 && records.every((r) => r.status === "ROUND_HOME");
-  }, [isHomeBreak, attendanceData?.isHomeBreak, attendanceData?.status, recordsMap]);
+    if (!isDirty && (attendanceData?.isHomeBreak || attendanceData?.status === "HOME_BREAK")) return true;
+    return effectiveSummaryRecords.length > 0 && effectiveSummaryRecords.every((r) => r.status === "ROUND_HOME");
+  }, [isHomeBreak, isDirty, attendanceData?.isHomeBreak, attendanceData?.status, effectiveSummaryRecords]);
 
   const isBreakSelected = isSemesterBreakSelected || isHomeBreakSelected;
 
@@ -686,9 +1077,23 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
       <div className="bg-white rounded-2xl p-5 border border-gray-200 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 text-xs font-bold text-[#A05AFF] uppercase tracking-wide">
+            <div className="flex items-center gap-2 flex-wrap text-xs font-bold text-[#A05AFF] uppercase tracking-wide">
               <Clock className="w-4 h-4" />
               <span>การเช็คยอดประจำวันเวลา 20.00 น.</span>
+              {isDirty ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-200 normal-case">
+                  {restoredFromDraft ? "กู้คืนข้อมูลที่เช็คค้างไว้ (ยังไม่บันทึก)" : "กำลังแก้ไข (ยังไม่บันทึก)"}
+                </span>
+              ) : isAlreadyCheckedOnDate ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 normal-case">
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>เช็คยอดแล้ว{attendanceData?.checkedAt ? ` (${attendanceData.checkedAt})` : ""}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200 normal-case">
+                  <span>รอเช็คยอด</span>
+                </span>
+              )}
             </div>
             <h2 className="text-xl font-black text-gray-900 mt-1">
               เช็ครายชื่อนักเรียน {currentDorm?.name}
@@ -743,7 +1148,7 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
                   max={todayStr}
                   onChange={(val) => {
                     if (val > todayStr) {
-                      alert("⚠️ ไม่สามารถเช็คยอดเกินวันที่ปัจจุบันได้");
+                      setActionFeedbackMsg({ type: "warning", text: "ไม่สามารถเช็คยอดเกินวันที่ปัจจุบันได้" });
                       setSelectedDate(todayStr);
                     } else {
                       setSelectedDate(val || todayStr);
@@ -781,34 +1186,70 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
                 </label>
                 <button
                   type="button"
-                  onClick={async () => {
-                    const confirmAction = window.confirm(
-                      `ยืนยันเปลี่ยนสถานะ "ทุกหอพัก" เป็นรอบกลับบ้านสำหรับวันที่ ${formatThaiFullDate(selectedDate)} หรือไม่?\n\nนักเรียนทุกคนในทุกหอพักจะถูกเปลี่ยนสถานะเป็น 'รอบกลับบ้าน' ทันที`
-                    );
-                    if (confirmAction) {
-                      await onBulkHomeBreak("SET_HOME_BREAK");
-                      setIsHomeBreak(true);
-                      // Update current view records
-                      const updated: Record<string, StudentAttendanceRecord> = {};
-                      students.forEach((s) => {
-                        updated[s.studentId] = { studentId: s.studentId, status: "ROUND_HOME", reason: "รอบกลับบ้าน" };
-                      });
-                      setRecordsMap(updated);
-                      // เมื่อเลือก รอบกลับบ้าน ไม่ต้องกรอกข้อมูลใดๆ ปล่อยว่าง
-                      setOrientationNotes([""]);
-                      alert(`เปลี่ยนสถานะทุกหอพักเป็น "รอบกลับบ้าน" เรียบร้อยแล้ว`);
-                    }
-                  }}
-                  className="px-3 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-xs cursor-pointer flex items-center gap-1.5 transition-all"
+                  onClick={() => setIsBulkHomeBreakConfirmOpen(true)}
+                  disabled={isBulkSaving}
+                  className="px-3 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-xs cursor-pointer flex items-center gap-1.5 transition-all disabled:opacity-50"
                   title="คลิกเดียวเปลี่ยนสถานะทุกหอพักเป็นรอบกลับบ้าน"
                 >
                   <Home className="w-4 h-4" />
-                  <span>รอบกลับบ้านทุกหอพัก</span>
+                  <span>{isBulkSaving ? "กำลังบันทึก..." : "รอบกลับบ้านทุกหอพัก"}</span>
                 </button>
               </div>
             )}
           </div>
         </div>
+
+        {/* Non-blocking Draft / Remote Update / Action Feedback Banners */}
+        {(restoredFromDraft || hasRemoteUpdateNotice) && (
+          <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                {hasRemoteUpdateNotice
+                  ? "มีข้อมูลการเช็คยอดของหอพักนี้ถูกอัปเดตในระบบขณะที่คุณกำลังแก้ไข (ระบบยังคงข้อมูลที่คุณเช็คค้างไว้ให้)"
+                  : "ระบบกู้คืนรายการเช็คยอดที่คุณทำค้างไว้ก่อนหน้านี้ให้อัตโนมัติ (ยังไม่ได้กดบันทึก)"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleDiscardDraftAndReload}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-center"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>โหลดข้อมูลล่าสุดจากระบบ</span>
+            </button>
+          </div>
+        )}
+
+        {actionFeedbackMsg && (
+          <div
+            className={`mt-4 p-3 rounded-xl border flex items-center justify-between gap-3 text-xs font-bold animate-fade-in ${
+              actionFeedbackMsg.type === "error"
+                ? "bg-rose-50 border-rose-300 text-rose-900"
+                : actionFeedbackMsg.type === "warning"
+                ? "bg-amber-50 border-amber-300 text-amber-900"
+                : actionFeedbackMsg.type === "success"
+                ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+                : "bg-blue-50 border-blue-300 text-blue-900"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {actionFeedbackMsg.type === "success" ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{actionFeedbackMsg.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionFeedbackMsg(null)}
+              className="p-1 rounded-md hover:bg-black/5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="bg-indigo-50/80 border border-indigo-200/80 rounded-2xl p-3.5 text-indigo-950 flex items-center justify-between gap-3 text-xs shadow-2xs">
@@ -967,11 +1408,23 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
               <div className="text-xs font-bold text-gray-700 bg-white border border-gray-200 px-3.5 py-2 rounded-xl whitespace-nowrap shadow-2xs">
                 <span className="text-emerald-600">อยู่หอ {presentCount}</span> / <span className="text-rose-600">ออกหอพัก {absentCount}</span>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setReviewClassRoomFilter(classRoomFilter);
+                  setReviewModalTab("BOTH");
+                }}
+                className="px-3.5 py-2 bg-white hover:bg-purple-50 text-purple-700 border border-purple-200 font-bold text-xs rounded-xl shadow-2xs transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                title="เปิดหน้าต่างทบทวนรายชื่อนักเรียนอยู่หอพักและออกหอพักเรียงตามระดับชั้น/ห้อง"
+              >
+                <Eye className="w-4 h-4" />
+                <span>ทบทวนรายชื่อ (อยู่หอ / ออกหอ)</span>
+              </button>
               {canEditAttendance && !(isThisDormPaused && !isAdminOrStaff) && (
                 <button
                   type="button"
                   onClick={handleSave}
-                  disabled={isSaving}
+                  disabled={isSaving || (isLoadingStudents && students.length === 0)}
                   className="px-5 py-2 bg-gradient-to-r from-[#A05AFF] to-[#9E58FF] hover:opacity-90 disabled:opacity-50 text-white font-extrabold text-xs rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
                   {isSaving ? (
@@ -987,54 +1440,45 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Quick Action Buttons & Combined Grade/Room Dropdown */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2.5 border-t border-gray-200/70">
+          {/* Row 2: Bulk Status Select Box, Copy Yesterday, Present/Absent Filter Buttons & Class/Room Dropdown */}
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-2.5 border-t border-gray-200/70">
             <div className="flex flex-wrap items-center gap-2.5">
-              {/* Quick Mark All Present */}
-              <button
-                type="button"
-                onClick={handleMarkAllPresent}
-                disabled={isHomeBreak || !canEditAttendance || isCopyingYesterday}
-                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>อยู่ครบทุกคน</span>
-              </button>
-
-              {/* Quick Mark All Home (Orange Button) */}
-              <button
-                type="button"
-                onClick={handleMarkAllHome}
-                disabled={isHomeBreak || !canEditAttendance || isCopyingYesterday}
-                className="bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-              >
-                <UserMinus className="w-4 h-4" />
-                <span>กลับบ้านทุกคน</span>
-              </button>
-
-              {/* Quick Mark All Semester Break (Dark Gray Button) */}
-              <button
-                type="button"
-                onClick={handleMarkAllSemesterBreak}
-                disabled={isHomeBreak || !canEditAttendance || isCopyingYesterday}
-                className="bg-neutral-800 hover:bg-neutral-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                title="กำหนดสถานะนักเรียนทุกคนในหอพักเป็นปิดภาคเรียน"
-              >
-                <CalendarOff className="w-4 h-4 text-neutral-300" />
-                <span>ปิดภาคเรียนทุกคน</span>
-              </button>
-
-              {/* Quick Mark All Not Arrived (Rose/Red Button) */}
-              <button
-                type="button"
-                onClick={handleMarkAllNotArrived}
-                disabled={isHomeBreak || !canEditAttendance || isCopyingYesterday}
-                className="bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                title="กำหนดสถานะนักเรียนทุกคนในหอพักเป็นยังไม่เข้าหอพัก"
-              >
-                <UserX className="w-4 h-4 text-white" />
-                <span>ยังไม่เข้าหอทุกคน</span>
-              </button>
+              {/* Bulk Status Select Box (อยู่ครบทุกคน / กลับบ้านทุกคน / ปิดภาคเรียนทุกคน / ยังไม่เข้าหอทุกคน) */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-gray-600 shrink-0">กำหนดสถานะทุกคน:</span>
+                <select
+                  value={bulkStatusValue}
+                  onChange={(e) => handleBulkStatusSelect(e.target.value)}
+                  disabled={isHomeBreak || !canEditAttendance || isCopyingYesterday}
+                  className={`text-xs font-bold rounded-xl px-3 py-2 border outline-none cursor-pointer transition-all shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed min-w-[180px] ${
+                    bulkStatusValue === "PRESENT"
+                      ? "bg-emerald-50 border-emerald-300 text-emerald-800 focus:ring-2 focus:ring-emerald-500"
+                      : bulkStatusValue === "HOME"
+                      ? "bg-amber-50 border-amber-300 text-amber-800 focus:ring-2 focus:ring-amber-500"
+                      : bulkStatusValue === "SEMESTER_BREAK"
+                      ? "bg-neutral-800 border-neutral-900 text-white focus:ring-2 focus:ring-neutral-600"
+                      : bulkStatusValue === "NOT_ARRIVED"
+                      ? "bg-rose-50 border-rose-300 text-rose-800 focus:ring-2 focus:ring-rose-500"
+                      : "bg-white border-gray-300 text-gray-800 focus:ring-2 focus:ring-purple-500"
+                  }`}
+                >
+                  <option value="" disabled className="bg-white text-gray-500">
+                    -- เลือกสถานะทุกคน --
+                  </option>
+                  <option value="PRESENT" className="bg-white text-emerald-800 font-bold">
+                    อยู่ครบทุกคน
+                  </option>
+                  <option value="HOME" className="bg-white text-amber-800 font-bold">
+                    กลับบ้านทุกคน
+                  </option>
+                  <option value="SEMESTER_BREAK" className="bg-neutral-800 text-white font-bold">
+                    ปิดภาคเรียนทุกคน
+                  </option>
+                  <option value="NOT_ARRIVED" className="bg-white text-rose-800 font-bold">
+                    ยังไม่เข้าหอทุกคน
+                  </option>
+                </select>
+              </div>
 
               {/* Copy Yesterday Out Students Button */}
               <button
@@ -1051,10 +1495,50 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
                 )}
                 <span>คัดลอกรายชื่อนักเรียนออกบ้าน</span>
               </button>
+
+              {/* Status Review Filter Buttons (แสดงรายชื่อ ทั้งหมด / อยู่หอพัก / ออกหอพัก เรียงตาม ระดับชั้น/ห้อง) */}
+              <div className="inline-flex items-center bg-white border border-gray-200 rounded-xl p-1 shadow-2xs gap-1">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("ALL")}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    statusFilter === "ALL"
+                      ? "bg-slate-800 text-white shadow-2xs"
+                      : "text-gray-600 hover:bg-gray-100"
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>ทั้งหมด ({effectiveSummaryRecords.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("PRESENT")}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    statusFilter === "PRESENT"
+                      ? "bg-emerald-600 text-white shadow-2xs"
+                      : "text-emerald-700 hover:bg-emerald-50"
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  <span>อยู่หอพัก ({presentCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("ABSENT")}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    statusFilter === "ABSENT"
+                      ? "bg-rose-600 text-white shadow-2xs"
+                      : "text-rose-700 hover:bg-rose-50"
+                  }`}
+                >
+                  <UserMinus className="w-3.5 h-3.5" />
+                  <span>ออกหอพัก ({absentCount})</span>
+                </button>
+              </div>
             </div>
 
             {/* Combined Class & Room Filter */}
-            <div className="flex items-center gap-2 self-start sm:self-auto">
+            <div className="flex items-center gap-2 self-start xl:self-auto">
               <span className="text-xs font-bold text-gray-600 shrink-0">ระดับชั้น/ห้อง:</span>
               <select
                 value={classRoomFilter}
@@ -1072,11 +1556,45 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
           </div>
         </div>
 
-        {/* Save Success Notification (Top visibility when clicking top Save button) */}
+        {/* Save Success Notification (Stays on page with next-dorm / dashboard quick actions) */}
         {saveSuccessMsg && (
-          <div className="p-3.5 border-b bg-emerald-50 text-emerald-800 border-emerald-200 flex items-center gap-2 text-xs font-bold animate-fade-in">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>{saveSuccessMsg}</span>
+          <div className="p-4 border-b bg-emerald-50 text-emerald-900 border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs animate-fade-in">
+            <div className="flex items-center gap-2 font-bold">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+              <span>{saveSuccessMsg}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {nextDormToCheck && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaveSuccessMsg(null);
+                    onDormChange(nextDormToCheck.id);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                >
+                  <span>เช็คหอพักถัดไป: {nextDormToCheck.name}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {onReturnToDashboard && (
+                <button
+                  type="button"
+                  onClick={onReturnToDashboard}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-xs cursor-pointer"
+                >
+                  กลับหน้าภาพรวม
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSaveSuccessMsg(null)}
+                className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+                title="ปิดแถบแจ้งเตือน"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1119,6 +1637,48 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
           </div>
         )}
 
+        {/* Active Status Filter Banner */}
+        {statusFilter !== "ALL" && (
+          <div
+            className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs font-bold ${
+              statusFilter === "PRESENT"
+                ? "bg-emerald-50/90 border-emerald-200 text-emerald-900"
+                : "bg-rose-50/90 border-rose-200 text-rose-900"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {statusFilter === "PRESENT" ? (
+                <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <UserMinus className="w-4 h-4 text-rose-600 shrink-0" />
+              )}
+              <span>
+                กำลังแสดงเฉพาะรายชื่อ: {statusFilter === "PRESENT" ? "นักเรียนอยู่หอพัก" : "นักเรียนออกหอพัก"} ({filteredStudents.length} คน) เรียงตาม ระดับชั้น/ห้อง
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setReviewClassRoomFilter(classRoomFilter);
+                  setReviewModalTab(statusFilter);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-[11px] font-bold cursor-pointer flex items-center gap-1"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>ดูแบบจัดกลุ่มทบทวน</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter("ALL")}
+                className="px-2.5 py-1 rounded-lg bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-[11px] font-bold cursor-pointer"
+              >
+                แสดงทั้งหมด
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Student Table */}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs text-gray-700">
@@ -1134,7 +1694,16 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {filteredStudents.length === 0 ? (
+              {isLoadingStudents && students.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-10 text-center text-purple-600 font-bold">
+                    <div className="inline-flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>กำลังโหลดรายชื่อนักเรียนในหอพัก...</span>
+                    </div>
+                  </td>
+                </tr>
+              ) : filteredStudents.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-gray-400 font-medium">
                     ไม่พบรายชื่อนักเรียนตามเงื่อนไขที่เลือก
@@ -1259,9 +1828,9 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
         <div className="p-4 bg-gray-50 border-t border-gray-200 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="text-xs text-gray-500">
             {saveSuccessMsg ? (
-              <span className="font-bold text-emerald-600 flex items-center gap-1.5 animate-bounce">
-                <CheckCircle2 className="w-4 h-4" />
-                {saveSuccessMsg}
+              <span className="font-bold text-emerald-700 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{saveSuccessMsg}</span>
               </span>
             ) : isThisDormPaused ? (
               <span className="font-bold text-rose-600 flex items-center gap-1.5">
@@ -1296,7 +1865,7 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={isSaving}
+                disabled={isSaving || (isLoadingStudents && students.length === 0)}
                 className="w-full sm:w-auto px-6 py-2.5 bg-gradient-to-r from-[#A05AFF] to-[#9E58FF] hover:opacity-90 disabled:opacity-50 text-white font-extrabold text-sm rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
               >
                 {isSaving ? (
@@ -1416,6 +1985,77 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
         </div>
       )}
 
+      {/* Bulk Home Break All Dorms Confirmation Modal */}
+      {isBulkHomeBreakConfirmOpen && onBulkHomeBreak && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden border border-amber-200 space-y-4 p-5">
+            <div className="flex items-center gap-3 border-b border-amber-100 pb-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <Home className="w-6 h-6 text-amber-600" />
+              </div>
+              <div>
+                <h3 className="font-extrabold text-gray-900 text-base">
+                  ยืนยันเปลี่ยนสถานะ "รอบกลับบ้านทุกหอพัก"
+                </h3>
+                <p className="text-xs text-gray-500 font-medium">
+                  วันที่ {formatThaiFullDate(selectedDate)}
+                </p>
+              </div>
+            </div>
+            <p className="text-xs text-gray-700 leading-relaxed">
+              นักเรียนทุกคนในทุกหอพักจะถูกตั้งสถานะเป็น <strong>"รอบกลับบ้าน"</strong> และบันทึกลงฐานข้อมูลทันที ต้องการดำเนินการต่อหรือไม่?
+            </p>
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setIsBulkHomeBreakConfirmOpen(false)}
+                disabled={isBulkSaving}
+                className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs rounded-xl transition-all cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isBulkSaving}
+                onClick={async () => {
+                  setIsBulkSaving(true);
+                  setActionFeedbackMsg(null);
+                  try {
+                    await onBulkHomeBreak("SET_HOME_BREAK");
+                    setIsHomeBreak(true);
+                    const updated: Record<string, StudentAttendanceRecord> = {};
+                    students.forEach((s) => {
+                      const sid = formatStudentId(s.studentId);
+                      updated[sid] = { studentId: sid, status: "ROUND_HOME", reason: "รอบกลับบ้าน" };
+                    });
+                    setRecordsMap(updated);
+                    setOrientationNotes([""]);
+                    try {
+                      sessionStorage.removeItem(getDraftStorageKey(selectedDate, selectedDormId));
+                    } catch {}
+                    markDirty(false);
+                    setIsBulkHomeBreakConfirmOpen(false);
+                    setSaveSuccessMsg(`เปลี่ยนสถานะทุกหอพักเป็น "รอบกลับบ้าน" วันที่ ${formatThaiMediumDate(selectedDate)} เรียบร้อยแล้ว`);
+                  } catch (err: any) {
+                    setIsBulkHomeBreakConfirmOpen(false);
+                    setActionFeedbackMsg({
+                      type: "error",
+                      text: `เกิดข้อผิดพลาด: ${err?.message || "ไม่สามารถเปลี่ยนสถานะทุกหอพักได้"}`
+                    });
+                  } finally {
+                    setIsBulkSaving(false);
+                  }
+                }}
+                className="px-5 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white font-extrabold text-xs rounded-xl shadow-md transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Home className="w-4 h-4" />
+                <span>{isBulkSaving ? "กำลังบันทึก..." : "ยืนยันทุกหอพัก"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Auto Popup: Head Teacher Notices Modal (แสดงเตือนก่อนเช็คยอดเมื่อมีประกาศประจำวัน) */}
       {isAutoNoticePopupOpen && isToday && activeDateNotices.length > 0 && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
@@ -1446,10 +2086,7 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setIsAutoNoticePopupOpen(false);
-                  setHasDismissedPopupToday(true);
-                }}
+                onClick={dismissNoticePopupToday}
                 className="w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-700 flex items-center justify-center text-sm font-bold transition-colors cursor-pointer shrink-0"
                 title="ปิดหน้าต่าง"
               >
@@ -1499,15 +2136,263 @@ export const AttendanceCheckView: React.FC<AttendanceCheckViewProps> = ({
             <div className="pt-2 border-t border-gray-100">
               <button
                 type="button"
-                onClick={() => {
-                  setIsAutoNoticePopupOpen(false);
-                  setHasDismissedPopupToday(true);
-                }}
+                onClick={dismissNoticePopupToday}
                 className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white font-black text-sm rounded-xl shadow-lg shadow-amber-500/25 transition-all cursor-pointer flex items-center justify-center gap-2"
               >
                 <CheckCircle2 className="w-5 h-5" />
                 <span>รับทราบเรื่องแจ้งอบรม (เริ่มเช็คยอดนักเรียน)</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Present & Absent Students Review Modal (Grouped & Sorted by Grade/Room) */}
+      {reviewModalTab && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 animate-fade-in">
+          <div className="bg-white rounded-3xl max-w-5xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-gray-200 overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-gray-200 bg-gray-50/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                  <Users className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-gray-900">
+                    ทบทวนรายชื่อนักเรียนอยู่หอพัก และ ออกหอพัก
+                  </h3>
+                  <p className="text-xs text-gray-500 font-medium">
+                    {currentDorm?.name} • วันที่ {formatThaiFullDate(selectedDate)} • เรียงตามระดับชั้น/ห้อง และเลขที่
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewModalTab(null)}
+                className="self-end sm:self-auto p-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 cursor-pointer"
+                title="ปิดหน้าต่าง"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Modal Controls: Tabs & Class/Room Filter */}
+            <div className="px-5 py-3 border-b border-gray-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setReviewModalTab("BOTH")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    reviewModalTab === "BOTH"
+                      ? "bg-purple-600 text-white shadow-xs"
+                      : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>แสดงทั้ง 2 กลุ่ม</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReviewModalTab("ABSENT")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    reviewModalTab === "ABSENT"
+                      ? "bg-rose-600 text-white shadow-xs"
+                      : "bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200"
+                  }`}
+                >
+                  <UserMinus className="w-3.5 h-3.5" />
+                  <span>ออกหอพัก ({absentReviewStudents.length} คน)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReviewModalTab("PRESENT")}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    reviewModalTab === "PRESENT"
+                      ? "bg-emerald-600 text-white shadow-xs"
+                      : "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  <span>อยู่หอพัก ({presentReviewStudents.length} คน)</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-gray-600 shrink-0">กรองระดับชั้น/ห้อง:</span>
+                <select
+                  value={reviewClassRoomFilter}
+                  onChange={(e) => setReviewClassRoomFilter(e.target.value)}
+                  className="bg-gray-50 border border-gray-300 text-xs font-bold text-gray-800 rounded-xl px-3 py-1.5 outline-none cursor-pointer focus:ring-2 focus:ring-purple-500"
+                >
+                  <option value="ALL">ทุกห้อง</option>
+                  {availableClassRooms.map((cr) => (
+                    <option key={cr} value={cr}>
+                      {cr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-5 bg-[#f8fafc]">
+              <div className={`grid gap-5 ${reviewModalTab === "BOTH" ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1"}`}>
+                {/* Absent / Out of Dorm Panel */}
+                {(reviewModalTab === "BOTH" || reviewModalTab === "ABSENT") && (
+                  <div className="bg-white rounded-2xl border border-rose-200 shadow-2xs overflow-hidden flex flex-col">
+                    <div className="px-4 py-3 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-rose-900 font-black text-sm">
+                        <UserMinus className="w-4 h-4 text-rose-600" />
+                        <span>รายชื่อนักเรียนออกหอพัก</span>
+                      </div>
+                      <span className="px-2.5 py-0.5 rounded-full bg-rose-600 text-white text-xs font-black">
+                        {absentReviewStudents.length} คน
+                      </span>
+                    </div>
+                    <div className="p-3 space-y-3 max-h-[55vh] overflow-y-auto">
+                      {absentReviewGroups.length === 0 ? (
+                        <div className="py-8 text-center text-xs text-gray-400 font-medium">
+                          ไม่มีนักเรียนออกหอพักในเงื่อนไขที่เลือก
+                        </div>
+                      ) : (
+                        absentReviewGroups.map((grp) => (
+                          <div key={grp.classRoom} className="border border-rose-100 rounded-xl overflow-hidden">
+                            <div className="px-3 py-1.5 bg-rose-50/70 border-b border-rose-100 flex items-center justify-between text-xs font-extrabold text-rose-900">
+                              <span>ระดับชั้น/ห้อง: {grp.classRoom}</span>
+                              <span>{grp.items.length} คน</span>
+                            </div>
+                            <div className="divide-y divide-gray-100">
+                              {grp.items.map((st, idx) => {
+                                const sid = formatStudentId(st.studentId);
+                                const rec = recordsMap[sid] || recordsMap[st.studentId];
+                                const stStatus: StudentAttendanceRecord["status"] = isHomeBreak
+                                  ? "ROUND_HOME"
+                                  : rec?.status || "HOME";
+                                const statusLabel = STATUS_LABELS[stStatus] || stStatus;
+                                return (
+                                  <div key={st.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-rose-50/30">
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-gray-900 truncate">
+                                        {idx + 1}. {st.title}{st.firstName} {st.lastName}
+                                        {st.nickname ? <span className="text-purple-700 ml-1">({st.nickname})</span> : null}
+                                      </div>
+                                      <div className="text-[11px] text-gray-500 font-medium">
+                                        เลขที่ {st.no || "-"} • รหัส {sid} • ห้องหอ {st.dormRoom || "-"}
+                                      </div>
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                      <span className="inline-block px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 font-bold text-[11px]">
+                                        {statusLabel}
+                                      </span>
+                                      {rec?.reason && stStatus === "OTHER" && (
+                                        <div className="text-[10px] text-gray-600 mt-0.5 max-w-[140px] truncate">
+                                          {rec.reason}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Present / Staying in Dorm Panel */}
+                {(reviewModalTab === "BOTH" || reviewModalTab === "PRESENT") && (
+                  <div className="bg-white rounded-2xl border border-emerald-200 shadow-2xs overflow-hidden flex flex-col">
+                    <div className="px-4 py-3 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-emerald-900 font-black text-sm">
+                        <UserCheck className="w-4 h-4 text-emerald-600" />
+                        <span>รายชื่อนักเรียนอยู่หอพัก</span>
+                      </div>
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-xs font-black">
+                        {presentReviewStudents.length} คน
+                      </span>
+                    </div>
+                    <div className="p-3 space-y-3 max-h-[55vh] overflow-y-auto">
+                      {presentReviewGroups.length === 0 ? (
+                        <div className="py-8 text-center text-xs text-gray-400 font-medium">
+                          ไม่มีนักเรียนอยู่หอพักในเงื่อนไขที่เลือก
+                        </div>
+                      ) : (
+                        presentReviewGroups.map((grp) => (
+                          <div key={grp.classRoom} className="border border-emerald-100 rounded-xl overflow-hidden">
+                            <div className="px-3 py-1.5 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-xs font-extrabold text-emerald-900">
+                              <span>ระดับชั้น/ห้อง: {grp.classRoom}</span>
+                              <span>{grp.items.length} คน</span>
+                            </div>
+                            <div className="divide-y divide-gray-100">
+                              {grp.items.map((st, idx) => {
+                                const sid = formatStudentId(st.studentId);
+                                const rec = recordsMap[sid] || recordsMap[st.studentId];
+                                const stStatus: StudentAttendanceRecord["status"] = rec?.status || "PRESENT";
+                                const statusLabel = STATUS_LABELS[stStatus] || stStatus;
+                                return (
+                                  <div key={st.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-emerald-50/30">
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-gray-900 truncate">
+                                        {idx + 1}. {st.title}{st.firstName} {st.lastName}
+                                        {st.nickname ? <span className="text-purple-700 ml-1">({st.nickname})</span> : null}
+                                      </div>
+                                      <div className="text-[11px] text-gray-500 font-medium">
+                                        เลขที่ {st.no || "-"} • รหัส {sid} • ห้องหอ {st.dormRoom || "-"}
+                                      </div>
+                                    </div>
+                                    <span
+                                      className={`inline-block px-2 py-0.5 rounded-lg font-bold text-[11px] shrink-0 ${
+                                        stStatus === "QUARANTINE"
+                                          ? "bg-emerald-200 text-red-700"
+                                          : "bg-emerald-100 text-emerald-800"
+                                      }`}
+                                    >
+                                      {statusLabel}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-gray-200 bg-white flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs font-bold text-gray-600">
+                สรุป: <span className="text-emerald-700">อยู่หอพัก {presentReviewStudents.length} คน</span> •{" "}
+                <span className="text-rose-700">ออกหอพัก {absentReviewStudents.length} คน</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewModalTab(null)}
+                  className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold text-xs cursor-pointer"
+                >
+                  ปิดหน้าต่างทบทวน
+                </button>
+                {canEditAttendance && !(isThisDormPaused && !isAdminOrStaff) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReviewModalTab(null);
+                      handleSave();
+                    }}
+                    disabled={isSaving || (isLoadingStudents && students.length === 0)}
+                    className="px-5 py-2 rounded-xl bg-gradient-to-r from-[#A05AFF] to-[#9E58FF] hover:opacity-90 disabled:opacity-50 text-white font-extrabold text-xs cursor-pointer flex items-center gap-1.5 shadow-sm"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>ดำเนินการบันทึกยอด</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

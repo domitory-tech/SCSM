@@ -78,6 +78,9 @@ function MainAppContent() {
   const [dbConnectionState, setDbConnectionState] = useState<"checking" | "online" | "offline" | "quota_exceeded">(() =>
     typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "checking"
   );
+  const [hasEnteredOnlineSession, setHasEnteredOnlineSession] = useState<boolean>(false);
+  const hasEnteredOnlineRef = React.useRef<boolean>(false);
+  const [isTransientOffline, setIsTransientOffline] = useState<boolean>(false);
   const [isRetryingConnection, setIsRetryingConnection] = useState<boolean>(false);
   const [firestoreAccessIssue, setFirestoreAccessIssueState] = useState<FirestoreAccessIssue | null>(null);
   const [isAuthBannerDismissed, setIsAuthBannerDismissed] = useState<boolean>(false);
@@ -130,9 +133,16 @@ function MainAppContent() {
 
   // Current user state (Restored from Session Cookie / sessionStorage so user stays logged in until browser is closed)
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getSessionUser());
-  const [activeTab, setActiveTab] = useState<string>(() =>
-    getFirstAccessibleMenuId(getSessionUser(), systemSettings.navigationPermissions)
-  );
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    const initialUser = getSessionUser();
+    try {
+      const savedTab = sessionStorage.getItem("dorm_active_tab");
+      if (savedTab && isMenuAccessible(savedTab, initialUser, systemSettings.navigationPermissions)) {
+        return savedTab;
+      }
+    } catch {}
+    return getFirstAccessibleMenuId(initialUser, systemSettings.navigationPermissions);
+  });
   const [isOpenMobile, setIsOpenMobile] = useState<boolean>(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
   const [targetTabPrompt, setTargetTabPrompt] = useState<string>("");
@@ -160,6 +170,9 @@ function MainAppContent() {
           } catch {}
           queryClient.setQueryData(["systemSettings"], cleanSettings);
         }
+        hasEnteredOnlineRef.current = true;
+        setHasEnteredOnlineSession(true);
+        setIsTransientOffline(false);
         setDbConnectionState("online");
         if (showSpinner) {
           invalidateFirestoreReadCache();
@@ -167,6 +180,8 @@ function MainAppContent() {
         }
       } else if (status.quotaExceeded) {
         setDbConnectionState("quota_exceeded");
+      } else if (hasEnteredOnlineRef.current) {
+        setIsTransientOffline(true);
       } else {
         setDbConnectionState("offline");
       }
@@ -184,7 +199,11 @@ function MainAppContent() {
       verifyDatabaseConnectivity(true);
     };
     const handleOffline = () => {
-      setDbConnectionState("offline");
+      if (hasEnteredOnlineRef.current) {
+        setIsTransientOffline(true);
+      } else {
+        setDbConnectionState("offline");
+      }
     };
 
     window.addEventListener("online", handleOnline);
@@ -198,7 +217,13 @@ function MainAppContent() {
       if (issue?.code === "QUOTA_EXCEEDED") {
         setDbConnectionState("quota_exceeded");
       } else if (issue?.code === "OFFLINE") {
-        setDbConnectionState("offline");
+        if (hasEnteredOnlineRef.current) {
+          setIsTransientOffline(true);
+        } else {
+          setDbConnectionState("offline");
+        }
+      } else if (issue === null && hasEnteredOnlineRef.current) {
+        setIsTransientOffline(false);
       }
     });
 
@@ -221,10 +246,42 @@ function MainAppContent() {
     };
   }, [verifyDatabaseConnectivity]);
 
-  // Active check state
-  const [selectedDormId, setSelectedDormId] = useState<string>("dorm-1");
+  // Active check state (persisted in sessionStorage so refreshes/reconnects do not lose context)
+  const [selectedDormId, setSelectedDormId] = useState<string>(() => {
+    try {
+      const savedDorm = sessionStorage.getItem("dorm_selected_dorm_id");
+      if (savedDorm) return savedDorm;
+    } catch {}
+    return getSessionUser()?.dormId || "dorm-1";
+  });
   const todayStr = getTodayDateString();
-  const [selectedAttendanceDate, setSelectedAttendanceDate] = useState<string>(todayStr);
+  const [selectedAttendanceDate, setSelectedAttendanceDate] = useState<string>(() => {
+    try {
+      const savedDate = sessionStorage.getItem("dorm_selected_attendance_date");
+      if (savedDate && /^\d{4}-\d{2}-\d{2}$/.test(savedDate) && savedDate <= todayStr) {
+        return savedDate;
+      }
+    } catch {}
+    return todayStr;
+  });
+
+  React.useEffect(() => {
+    try {
+      sessionStorage.setItem("dorm_active_tab", activeTab);
+    } catch {}
+  }, [activeTab]);
+
+  React.useEffect(() => {
+    try {
+      sessionStorage.setItem("dorm_selected_dorm_id", selectedDormId);
+    } catch {}
+  }, [selectedDormId]);
+
+  React.useEffect(() => {
+    try {
+      sessionStorage.setItem("dorm_selected_attendance_date", selectedAttendanceDate);
+    } catch {}
+  }, [selectedAttendanceDate]);
 
   // Ensure activeTab is always an accessible menu for the current user/guest
   React.useEffect(() => {
@@ -238,9 +295,12 @@ function MainAppContent() {
 
   // Connection & Login Gate Policy:
   // - While checking initial database connectivity, show a centered checking card so no app UI flashes prematurely
-  // - If offline or Firestore daily read quota is exceeded, hide ALL system pages and show ONLY a centered message card
+  // - If initial connection is offline or Firestore daily read quota is exceeded, hide ALL system pages and show ONLY a centered message card
+  // - Once entered online, transient network drops show an inline warning banner instead of unmounting active forms
   // - If online: follow admin Visitor Access Mode (systemSettings.guestRequiresLogin)
-  const isConnectionBlocked = dbConnectionState === "offline" || dbConnectionState === "quota_exceeded";
+  const isConnectionBlocked =
+    dbConnectionState === "quota_exceeded" ||
+    (dbConnectionState === "offline" && !hasEnteredOnlineSession);
   const isCheckingInitialConnection = dbConnectionState === "checking";
   const isLoginGateActive =
     !currentUser &&
@@ -312,6 +372,18 @@ function MainAppContent() {
     }
     return EMPTY_TODAY_ATTENDANCE;
   }, [todayAttendanceAll]);
+
+  const attendanceDormStudents = React.useMemo(() => {
+    const currentDorm = dorms.find((d) => d.id === selectedDormId);
+    return students.filter((s) =>
+      currentDorm ? matchStudentToDorm(s, currentDorm) : s.dormId === selectedDormId
+    );
+  }, [students, dorms, selectedDormId]);
+
+  const attendanceDateNotices = React.useMemo(
+    () => notices.filter((n) => n.date === selectedAttendanceDate),
+    [notices, selectedAttendanceDate]
+  );
 
   // Mutations
   const addDormMutation = useAddDormMutation();
@@ -515,6 +587,11 @@ function MainAppContent() {
         }}
         onLogout={() => {
           clearSessionUser();
+          try {
+            sessionStorage.removeItem("dorm_active_tab");
+            sessionStorage.removeItem("dorm_selected_dorm_id");
+          } catch {}
+          setSelectedDormId("dorm-1");
           setCurrentUser(null);
         }}
       />
@@ -567,6 +644,34 @@ function MainAppContent() {
         {/* Right Side Column: Main Content Area + Bottom Footer */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#f2f4f9]">
           <main className="flex-1 overflow-y-auto p-4 lg:p-8 pb-6">
+          {isTransientOffline && (
+            <div className="mb-5 rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-white to-orange-50 p-4 shadow-sm">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <WifiOff className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1 min-w-0">
+                    <h3 className="text-sm font-extrabold text-amber-950">
+                      การเชื่อมต่ออินเทอร์เน็ตขาดหายชั่วคราว (กำลังทำงานในโหมดสำรองข้อมูลในเครื่อง)
+                    </h3>
+                    <p className="text-xs text-amber-900 leading-relaxed">
+                      ข้อมูลที่กำลังกรอกยังคงอยู่ครบถ้วน ท่านสามารถเช็คยอดต่อและกดบันทึกได้ หรือกดลองเชื่อมต่อใหม่เมื่อสัญญาณกลับมา
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => verifyDatabaseConnectivity(true)}
+                  disabled={isRetryingConnection}
+                  className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-2xs shrink-0 self-start sm:self-center"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRetryingConnection ? "animate-spin" : ""}`} />
+                  <span>{isRetryingConnection ? "กำลังเชื่อมต่อ..." : "ลองเชื่อมต่อใหม่"}</span>
+                </button>
+              </div>
+            </div>
+          )}
           {firestoreAccessIssue?.code === "ANONYMOUS_AUTH_DISABLED" &&
             !isAuthBannerDismissed && (
             <div className="mb-5 rounded-2xl border-2 border-rose-300 bg-gradient-to-r from-rose-50 via-white to-amber-50 p-4 shadow-sm">
@@ -670,16 +775,15 @@ function MainAppContent() {
               dorms={dorms}
               selectedDormId={selectedDormId}
               onDormChange={setSelectedDormId}
-              students={students.filter((s) => {
-                const currentDorm = dorms.find((d) => d.id === selectedDormId);
-                return currentDorm ? matchStudentToDorm(s, currentDorm) : s.dormId === selectedDormId;
-              })}
+              students={attendanceDormStudents}
+              isLoadingStudents={isLoadingStudents}
+              todayAttendance={resolvedTodayAttendance}
               attendanceData={
                 singleDormAttendance && "records" in singleDormAttendance
                   ? (singleDormAttendance as any)
                   : undefined
               }
-              notices={notices.filter((n) => n.date === selectedAttendanceDate)}
+              notices={attendanceDateNotices}
               onSaveAttendance={async (payload) => {
                 await saveAttendanceMutation.mutateAsync(payload);
               }}
@@ -870,6 +974,11 @@ function MainAppContent() {
         }}
         onLogout={() => {
           clearSessionUser();
+          try {
+            sessionStorage.removeItem("dorm_active_tab");
+            sessionStorage.removeItem("dorm_selected_dorm_id");
+          } catch {}
+          setSelectedDormId("dorm-1");
           setCurrentUser(null);
           setActiveTab(getFirstAccessibleMenuId(null, systemSettings.navigationPermissions));
           setPendingTargetTabId("");
