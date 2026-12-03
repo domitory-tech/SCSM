@@ -521,10 +521,6 @@ export const FingerprintCompareView: React.FC<FingerprintCompareViewProps> = ({
   };
 
   const handleExecutePrint = () => {
-    if (printItems.length === 0) {
-      setPrintError("กรุณาเลือกรายชื่อนักเรียนอย่างน้อย 1 คนจากตารางเปรียบเทียบก่อนสั่งพิมพ์");
-      return;
-    }
     try {
       setPrintError("");
       printLateDormReport({
@@ -1623,12 +1619,7 @@ export const FingerprintCompareView: React.FC<FingerprintCompareViewProps> = ({
                 <button
                   type="button"
                   onClick={handleExecutePrint}
-                  disabled={printItems.length === 0}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl transition-all shadow-md ${
-                    printItems.length === 0
-                      ? "bg-slate-700 text-slate-400 cursor-not-allowed"
-                      : "bg-purple-600 hover:bg-purple-500 text-white cursor-pointer"
-                  }`}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl transition-all shadow-md bg-purple-600 hover:bg-purple-500 text-white cursor-pointer"
                 >
                   <Printer className="w-4 h-4" />
                   <span>สั่งพิมพ์ / PDF</span>
@@ -1833,8 +1824,12 @@ export const FingerprintCompareView: React.FC<FingerprintCompareViewProps> = ({
                             className="border border-slate-400 px-4 py-8 text-center text-slate-500 font-semibold space-y-2"
                           >
                             <div>
-                              {selectedScopeCounts.selectedTotal === 0
+                              {selectedScopeCounts.selectedTotal === 0 &&
+                              comparison.counts.lateTotalCount > 0
                                 ? "ยังไม่ได้เลือกรายชื่อนักเรียนจากตารางเปรียบเทียบ"
+                                : comparison.counts.lateTotalCount === 0 &&
+                                  selectedScopeCounts.selectedTotal === 0
+                                ? "ไม่มีนักเรียนลงหอพักสาย (0 คน)"
                                 : "ไม่พบรายชื่อนักเรียนลงหอพักสายตามเงื่อนไขที่เลือก"}
                             </div>
                             {selectedScopeCounts.selectedTotal === 0 &&

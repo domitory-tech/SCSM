@@ -296,7 +296,7 @@ export function generateLateDormReportHtml(data: LateDormPrintData): string {
       : `
         <tr>
           <td colspan="7" class="border border-slate-400 px-4 py-8 text-center text-slate-500 font-semibold">
-            ไม่พบรายชื่อนักเรียนลงหอพักสายตามเงื่อนไขที่เลือก
+            ไม่มีนักเรียนลงหอพักสาย (0 คน)
           </td>
         </tr>
       `;
